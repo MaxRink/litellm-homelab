@@ -19,6 +19,7 @@ from litellm._internal_context import service_target
 from litellm.caching.caching import DualCache
 from litellm.caching.redis_cache import RedisCircuitBreakerOpenError
 from litellm.exceptions import ServiceUnavailableError
+from litellm.homelab_fork import homelab_unlimited
 from litellm.integrations.custom_logger_v2.call import CallContext
 from litellm.integrations.custom_logger_v2.derivations import key_identity, mapping, member
 from litellm.integrations.custom_logger_v2.enums import Field, Hook
@@ -382,7 +383,7 @@ class CapacityHost:
             "priority_reservation": None
             if reservation is None
             else [[name, value] for name, value in reservation.items()],
-            "licensed": os.getenv("LITELLM_LICENSE", None) is not None,
+            "licensed": os.getenv("LITELLM_LICENSE", None) is not None or homelab_unlimited(),
             "default_priority": settings.default_priority,
             "saturation_threshold": settings.saturation_threshold,
             "class_split": list(settings.priority_class_share_config.split_equally_among_active),
