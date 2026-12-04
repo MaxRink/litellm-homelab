@@ -11,8 +11,15 @@ homelab.
 
 ## Base
 
-The fork tracks upstream stable tags. The current base is **v1.112.0**
-(released 2026-12-01). The v1.110.4 -> v1.112.0 forward port (2026-12-02)
+The fork tracks upstream stable tags. The current base is **v1.112.1**
+(released 2026-12-02). The v1.112.0 -> v1.112.1 forward port (2026-12-04)
+re-applied both fork commits without conflicts: v1.112.1 changes only MCP
+OAuth credential refresh files, packaging and the lock file, none of which the
+fork touches, and adds no Prisma migration. The fork delta is byte-identical
+to the v1.112.0 branch. v1.112.1 does not contain upstream #54196 (rustls on
+aws-lc-rs, hybrid ML-KEM on the native client); that arrives with v1.113.0.
+
+The v1.110.4 -> v1.112.0 forward port (2026-12-02)
 re-applied both fork commits; upstream merged none of the carried fixes.
 Six files conflicted with upstream refactors and were resolved by hand:
 

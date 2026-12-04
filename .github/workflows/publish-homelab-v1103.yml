@@ -6,7 +6,7 @@ on:
       tag:
         description: Image tag to publish (defaults to the upstream release)
         required: false
-        default: v1.112.0
+        default: v1.112.1
 
 permissions:
   contents: read

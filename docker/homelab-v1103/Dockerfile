@@ -7,14 +7,14 @@
 # below is a file this repository still changes relative to upstream.
 #
 # Build context is the repository root:
-#   docker build -f docker/homelab-v1103/Dockerfile -t litellm-homelab:v1.112.0 .
+#   docker build -f docker/homelab-v1103/Dockerfile -t litellm-homelab:v1.112.1 .
 #
 # The directory keeps its v1103 name so the publish workflow path stays stable.
 #
 # Runtime switches (see HOMELAB.md):
 #   LITELLM_HOMELAB_UNLIMITED=true   unlimited licence mode (default)
 #   LITELLM_HOMELAB_UNLIMITED=false  restore upstream community enforcement
-ARG BASE_IMAGE=ghcr.io/berriai/litellm:v1.112.0@sha256:7e26f198655a9c3f5e920a3de3f99cb6a12d8e9ace2fa6259a95909f1f208dcd
+ARG BASE_IMAGE=ghcr.io/berriai/litellm:v1.112.1@sha256:2a7674629d3fe9307c7906a2d72488de6a875e27228fbe0332756753ec4d24b2
 FROM ${BASE_IMAGE}
 
 ARG SITE=/app/.venv/lib/python3.13/site-packages/litellm
@@ -24,7 +24,7 @@ COPY litellm/homelab_fork.py ${SITE}/homelab_fork.py
 COPY litellm/proxy/auth/litellm_license.py ${SITE}/proxy/auth/litellm_license.py
 COPY litellm/repositories/user_repository.py ${SITE}/repositories/user_repository.py
 COPY litellm/proxy/hooks/dynamic_rate_limiter.py ${SITE}/proxy/hooks/dynamic_rate_limiter.py
-# v1.112.0: dynamic_rate_limiter_v3 is a shim; its licence check lives here.
+# Since v1.112.0: dynamic_rate_limiter_v3 is a shim; its licence check lives here.
 COPY litellm/proxy/hooks/model_capacity_native.py ${SITE}/proxy/hooks/model_capacity_native.py
 COPY litellm/secret_managers/aws_secret_manager.py ${SITE}/secret_managers/aws_secret_manager.py
 
