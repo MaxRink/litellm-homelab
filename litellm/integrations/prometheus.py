@@ -4272,8 +4272,9 @@ class PrometheusLogger(CustomLogger):
             original_model_group,
             kwargs,
         )
-        _metadata_key: Final = get_metadata_variable_name_from_kwargs(kwargs)
-        _metadata: Final = kwargs.get(_metadata_key) or {}
+        _metadata: Final = (
+            get_litellm_metadata_from_kwargs(kwargs) or kwargs.get(get_metadata_variable_name_from_kwargs(kwargs)) or {}
+        )
         standard_metadata: Final[StandardLoggingMetadata] = StandardLoggingPayloadSetup.get_standard_logging_metadata(
             metadata=_metadata
         )
@@ -4317,8 +4318,9 @@ class PrometheusLogger(CustomLogger):
             kwargs,
         )
         _new_model: Final = _KWARG_VALUE.validate_python(kwargs.get("model"))
-        _metadata_key: Final = get_metadata_variable_name_from_kwargs(kwargs)
-        _metadata: Final = kwargs.get(_metadata_key) or {}
+        _metadata: Final = (
+            get_litellm_metadata_from_kwargs(kwargs) or kwargs.get(get_metadata_variable_name_from_kwargs(kwargs)) or {}
+        )
         _tags: Final = cast(list[str], kwargs.get("tags") or [])
         standard_metadata: Final[StandardLoggingMetadata] = StandardLoggingPayloadSetup.get_standard_logging_metadata(
             metadata=_metadata

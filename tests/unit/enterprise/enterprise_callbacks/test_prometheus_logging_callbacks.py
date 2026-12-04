@@ -1162,6 +1162,71 @@ async def test_log_failure_fallback_event(prometheus_logger, known_model_router)
     prometheus_logger.litellm_deployment_failed_fallbacks.labels().inc.assert_called_once()
 
 
+_FALLBACK_CALLER_METADATA = {
+    "user_api_key_hash": "test_hash",
+    "user_api_key_alias": "test_alias",
+    "user_api_key_team_id": "test_team",
+    "user_api_key_team_alias": "test_team_alias",
+}
+_FALLBACK_CALLER_LABELS = {
+    "hashed_api_key": "test_hash",
+    "api_key_alias": "test_alias",
+    "team": "test_team",
+    "team_alias": "test_team_alias",
+}
+_FALLBACK_NO_CALLER_LABELS = dict.fromkeys(_FALLBACK_CALLER_LABELS)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("event", "metric"),
+    [
+        ("log_success_fallback_event", "litellm_deployment_successful_fallbacks"),
+        ("log_failure_fallback_event", "litellm_deployment_failed_fallbacks"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("kwargs", "caller_labels"),
+    [
+        pytest.param(
+            {"model": "gpt-5.5", "litellm_params": {"metadata": _FALLBACK_CALLER_METADATA}},
+            _FALLBACK_CALLER_LABELS,
+            id="router_litellm_params_metadata",
+        ),
+        pytest.param(
+            {"model": "gpt-5.5", "litellm_params": {"litellm_metadata": _FALLBACK_CALLER_METADATA}},
+            _FALLBACK_CALLER_LABELS,
+            id="router_litellm_params_litellm_metadata",
+        ),
+        pytest.param(
+            {"model": "gpt-5.5", "metadata": _FALLBACK_CALLER_METADATA},
+            _FALLBACK_CALLER_LABELS,
+            id="legacy_top_level_metadata",
+        ),
+        pytest.param({"model": "gpt-5.5"}, _FALLBACK_NO_CALLER_LABELS, id="sdk_call_without_caller"),
+    ],
+)
+async def test_fallback_event_keeps_caller_labels_for_both_kwargs_shapes(
+    prometheus_logger, known_model_router, event, metric, kwargs, caller_labels
+):
+    setattr(prometheus_logger, metric, MagicMock())
+
+    await getattr(prometheus_logger, event)(
+        original_model_group="gpt-5-mini",
+        kwargs=kwargs,
+        original_exception=litellm.RateLimitError(message="Test error", llm_provider="openai", model="gpt-5-mini"),
+    )
+
+    getattr(prometheus_logger, metric).labels.assert_called_once_with(
+        requested_model="gpt-5-mini",
+        fallback_model="gpt-5.5",
+        **caller_labels,
+        exception_status="429",
+        exception_class="Openai.RateLimitError",
+        model_id=None,
+    )
+
+
 def test_deployment_state_management(prometheus_logger):
     prometheus_logger.litellm_deployment_state = MagicMock()
 
