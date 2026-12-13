@@ -9,6 +9,7 @@
 
 import ast
 import hashlib
+import hmac
 import json
 import logging
 import math
@@ -680,6 +681,16 @@ class Cache:
     )
     _SEMANTIC_CACHE_END_USER_SCOPE_FIELD: Final = "user_api_key_end_user_id"
 
+    # Proxy authentication metadata is trusted server state, rather than a
+    # caller-controlled request parameter. Exact response caches must still
+    # keep responses from different proxy callers separate.
+    _PROXY_CACHE_SCOPE_FIELDS: tuple[str, ...] = (
+        "user_api_key_hash",
+        "user_api_key_user_id",
+        "user_api_key_team_id",
+        "user_api_key_org_id",
+    )
+
     def _is_semantic_cache(self) -> bool:
         return self.type in (
             LiteLLMCacheType.REDIS_SEMANTIC,
@@ -709,7 +720,29 @@ class Cache:
         )
         return "".join(f"{field}: {value}" for field, value in scope_values if value is not None)
 
-    def get_cache_key(self, **kwargs: object) -> str:
+    def _get_proxy_cache_scope(self, kwargs: Mapping[str, object]) -> str:
+        """Return a stable, non-secret scope for authenticated proxy callers."""
+
+        def as_mapping(value: object) -> Mapping[str, object]:
+            return value if isinstance(value, Mapping) else {}
+
+        litellm_params: Final = as_mapping(kwargs.get("litellm_params"))
+        metadata_sources: Final = tuple(  # comprehension-ok: flatten trusted metadata containers
+            as_mapping(source.get(key))
+            for source in (kwargs, litellm_params)
+            for key in ("metadata", "litellm_metadata")
+        )
+
+        scope_values: Final = tuple(
+            (
+                field,
+                next((source[field] for source in metadata_sources if source.get(field) is not None), None),
+            )
+            for field in self._PROXY_CACHE_SCOPE_FIELDS
+        )
+        return "".join(f"{field}: {value}" for field, value in scope_values if value is not None)
+
+    def get_cache_key(self, **kwargs: object) -> str | None:  # kwargs-ok: dynamic request parameters are part of the cache key
         """
         Get the cache key for the given arguments.
 
@@ -719,14 +752,24 @@ class Cache:
         Returns:
             str: The cache key generated from the arguments, or None if no cache key could be generated.
         """
+        authenticated_caller, authenticated_namespace = self._get_authenticated_cache_namespace(**kwargs)
+        if authenticated_caller and authenticated_namespace is None:
+            # An authenticated request without a stable server-side identity must
+            # never fall back to a shared or client-selected cache key.
+            return None
+
         preset_cache_key: Final = self.get_preset_cache_key_from_kwargs(**kwargs)
         if preset_cache_key is not None:
             verbose_logger.debug("\nReturning preset cache key: %s", preset_cache_key)
+            if authenticated_caller:
+                return self._add_namespace_to_cache_key(preset_cache_key, **kwargs)
             return preset_cache_key
 
         hashed_cache_key: Final = self._add_namespace_to_cache_key(
             _hash_cache_key_fragments(self._cache_key_fragments(kwargs)), **kwargs
         )
+        if hashed_cache_key is None:
+            return None
         verbose_logger.debug("\nCreated cache key: %s", hashed_cache_key)
         # Remove preset_cache_key from kwargs to avoid "got multiple values" TypeError
         # when kwargs already contains preset_cache_key from upstream callers
@@ -763,6 +806,8 @@ class Cache:
             yield from _format_fragments(param_value)
         if is_semantic_cache:
             yield self._get_semantic_cache_tenant_scope(kwargs)
+        else:
+            yield self._get_proxy_cache_scope(kwargs)
         yield _keyed_provider_params_in_extra_body(kwargs)
         reasoning_summary: Final = peek_reasoning_summary_aliases(kwargs)
         if reasoning_summary is not None:
@@ -895,7 +940,11 @@ class Cache:
         """
         return _hash_cache_key_fragments((cache_key,))
 
-    def _add_namespace_to_cache_key(self, hash_hex: str, **kwargs) -> str:
+    def _add_namespace_to_cache_key(
+        self,
+        hash_hex: str,
+        **kwargs: object,  # kwargs-ok: cache request metadata is extensible
+    ) -> str | None:
         """
         If a redis namespace is provided, add it to the cache key
 
@@ -906,13 +955,143 @@ class Cache:
         Returns:
             str: The final hashed cache key with the redis namespace.
         """
-        dynamic_cache_control: Final[DynamicCacheControl] = kwargs.get("cache", {})
-        metadata: Final = kwargs.get("metadata") or {}
-        namespace: Final = dynamic_cache_control.get("namespace") or metadata.get("redis_namespace") or self.namespace
+        cache_value: Final = kwargs.get("cache")
+        dynamic_cache_control: Final[Mapping[str, object]] = (
+            cast(Mapping[str, object], cache_value)  # cast-ok: runtime Mapping check establishes the cache shape
+            if isinstance(cache_value, Mapping)
+            else {}
+        )
+        litellm_params_value: Final = kwargs.get("litellm_params")
+        litellm_params: Final[Mapping[str, object]] = (
+            cast(  # cast-ok: runtime Mapping check establishes metadata shape
+                Mapping[str, object], litellm_params_value
+            )
+            if isinstance(litellm_params_value, Mapping)
+            else {}
+        )
+        metadata_sources: Final[tuple[Mapping[str, object], ...]] = tuple(
+            cast(Mapping[str, object], source)  # cast-ok: runtime Mapping check establishes metadata shape
+            for source in (
+                kwargs.get("metadata"),
+                kwargs.get("litellm_metadata"),
+                litellm_params.get("metadata"),
+                litellm_params.get("litellm_metadata"),
+            )
+            if isinstance(source, Mapping)
+        )
+        authenticated_caller, authenticated_namespace = self._get_authenticated_cache_namespace(**kwargs)
+        if authenticated_caller and authenticated_namespace is None:
+            return None
+        requested_namespace_value: Final = dynamic_cache_control.get("namespace")
+        requested_namespace: Final[str | None] = (
+            requested_namespace_value if isinstance(requested_namespace_value, str) else None
+        )
+        metadata_namespace_value: Final = next(
+            (
+                source.get("redis_namespace")
+                for source in metadata_sources
+                if isinstance(source.get("redis_namespace"), str) and source.get("redis_namespace")
+            ),
+            None,
+        )
+        metadata_namespace: Final[str | None] = (
+            metadata_namespace_value if isinstance(metadata_namespace_value, str) else None
+        )
+        namespace: Final[str | None] = (
+            ":".join(
+                value
+                for value in (
+                    self.namespace,
+                    authenticated_namespace,
+                    requested_namespace,
+                    metadata_namespace,
+                )
+                if isinstance(value, str) and value
+            )
+            if authenticated_namespace is not None
+            else requested_namespace or metadata_namespace or self.namespace
+        )
         if namespace:
-            hash_hex = f"{namespace}:{hash_hex}"
+            prefix = f"{namespace}:"  # rebind-ok: namespace prefix is final key representation
+            if not hash_hex.startswith(prefix):
+                hash_hex = f"{prefix}{hash_hex}"  # rebind-ok: namespace prefix is the final cache key representation
         verbose_logger.debug("Final hashed key: %s", hash_hex)
         return hash_hex
+
+    def _get_authenticated_cache_namespace(
+        self,
+        **kwargs: object,  # kwargs-ok: proxy metadata is dynamic
+    ) -> tuple[bool, str | None]:
+        """Return whether trusted auth metadata exists and its stable cache namespace.
+
+        ``UserAPIKeyAuth.token`` is the proxy's server-side hashed token identity.
+        API-key-only objects without it cannot be safely separated, so callers
+        must bypass cache reads and writes rather than use a shared fallback.
+        """
+        litellm_params_value: Final = kwargs.get("litellm_params")
+        litellm_params: Final[Mapping[str, object]] = (
+            cast(  # cast-ok: runtime mapping check precedes this cast
+                Mapping[str, object], litellm_params_value
+            )
+            if isinstance(litellm_params_value, Mapping)
+            else {}
+        )
+        metadata_sources: Final[tuple[Mapping[str, object], ...]] = tuple(
+            cast(  # cast-ok: source was filtered to Mapping
+                Mapping[str, object], source
+            )
+            for source in (
+                kwargs.get("metadata"),
+                kwargs.get("litellm_metadata"),
+                litellm_params.get("metadata"),
+                litellm_params.get("litellm_metadata"),
+            )
+            if isinstance(source, Mapping)
+        )
+        try:
+            from litellm.proxy._types import UserAPIKeyAuth
+        except ImportError:
+
+            class UserAPIKeyAuth:  # pragma: no cover - proxy types are available in proxy deployments
+                pass
+
+        for metadata in metadata_sources:
+            auth_object: object | None = metadata.get("user_api_key_auth")
+            if not isinstance(auth_object, UserAPIKeyAuth):
+                continue
+            token = getattr(auth_object, "token", None)
+            if not isinstance(token, str) or not token:
+                return True, None
+            identity_fields = {
+                "api_key_hash": token,
+                "team_id": getattr(auth_object, "team_id", None),
+                "project_id": getattr(auth_object, "project_id", None),
+                "org_id": getattr(auth_object, "org_id", None),
+                "user_id": getattr(auth_object, "user_id", None),
+                "end_user_id": getattr(auth_object, "end_user_id", None),
+                "user_role": getattr(auth_object, "user_role", None),
+            }
+            identity = json.dumps(identity_fields, sort_keys=True, default=str, separators=(",", ":"))
+            namespace_digest = hmac.new(
+                b"litellm-cache-namespace-v1", identity.encode("utf-8"), hashlib.sha256
+            ).hexdigest()[:32]
+            return True, "caller:" + namespace_digest
+        return False, None
+
+    def _prepare_explicit_cache_key(
+        self,
+        explicit_key: object,
+        **kwargs: object,  # kwargs-ok: auth metadata scopes caller keys
+    ) -> str | None:
+        """Validate and scope a caller-provided cache key before backend access."""
+        if not isinstance(explicit_key, str):
+            return None
+        authenticated_caller, authenticated_namespace = self._get_authenticated_cache_namespace(**kwargs)
+        if not authenticated_caller:
+            return explicit_key
+        if authenticated_namespace is None:
+            return None
+        return self._add_namespace_to_cache_key(explicit_key, **kwargs)
 
     def generate_streaming_content(self, content: str):
         chunk_size: Final = 5  # Adjust the chunk size as needed
@@ -1032,9 +1211,11 @@ class Cache:
                 return
             with response_cache_phase("get"):
                 if "cache_key" in kwargs:
-                    cache_key = kwargs["cache_key"]
+                    cache_key = self._prepare_explicit_cache_key(  # rebind-ok: normalize explicit caller key
+                        kwargs["cache_key"], **kwargs
+                    )
                 else:
-                    cache_key = self.get_cache_key(**kwargs)
+                    cache_key = self.get_cache_key(**kwargs)  # rebind-ok: derive caller key
                 if cache_key is not None:
                     max_age: Final = self.response_cache_max_age(kwargs, sync=True)
                     backend: Final[BaseCache] = self.cache if dynamic_cache_object is None else dynamic_cache_object
@@ -1064,9 +1245,11 @@ class Cache:
 
             with response_cache_phase("get"):
                 if "cache_key" in kwargs:
-                    cache_key = kwargs["cache_key"]
+                    cache_key = self._prepare_explicit_cache_key(  # rebind-ok: normalize explicit caller key
+                        kwargs["cache_key"], **kwargs
+                    )
                 else:
-                    cache_key = self.get_cache_key(**kwargs)
+                    cache_key = self.get_cache_key(**kwargs)  # rebind-ok: derive caller key
                 if cache_key is not None:
                     max_age: Final = self.response_cache_max_age(kwargs)
                     backend: Final[BaseCache] = self.cache if dynamic_cache_object is None else dynamic_cache_object
@@ -1081,42 +1264,40 @@ class Cache:
         """
         Common implementation across sync + async add_cache functions
         """
-        try:
-            if "cache_key" in kwargs:
-                cache_key = kwargs["cache_key"]
-            else:
-                cache_key = self.get_cache_key(**kwargs)
-            if cache_key is not None:
-                if isinstance(result, BaseModel):
-                    result = result.model_dump_json(exclude_unset=True)
+        if "cache_key" in kwargs:
+            cache_key = self._prepare_explicit_cache_key(  # rebind-ok: normalize explicit caller key
+                kwargs["cache_key"], **kwargs
+            )
+        else:
+            cache_key = self.get_cache_key(**kwargs)  # rebind-ok: derive caller key
+        if cache_key is not None:
+            if isinstance(result, BaseModel):
+                result = result.model_dump_json(exclude_unset=True)
 
-                ## DEFAULT TTL ##
-                if self.ttl is not None:
-                    kwargs["ttl"] = self.ttl
-                ## Get Cache-Controls ##
-                _cache_kwargs: Final = as_str_mapping(kwargs.get("cache"))
-                if _cache_kwargs is not None:
-                    for k, v in _cache_kwargs.items():
-                        if k == "ttl":
-                            kwargs["ttl"] = v
+            ## DEFAULT TTL ##
+            if self.ttl is not None:
+                kwargs["ttl"] = self.ttl
+            ## Get Cache-Controls ##
+            _cache_kwargs: Final = as_str_mapping(kwargs.get("cache"))
+            if _cache_kwargs is not None:
+                for k, v in _cache_kwargs.items():
+                    if k == "ttl":
+                        kwargs["ttl"] = v
 
-                ttl: Final = response_cache_policy_ttl(kwargs)
-                cached_data: Final = {
-                    "timestamp": time.time(),
-                    "response": result,
-                    **({"response_cache_ttl": ttl} if ttl is not None and not self._is_semantic_cache() else {}),
-                }
-                if ttl is not None:
-                    if self.type == LiteLLMCacheType.LOCAL:
-                        return cache_key, cached_data, {**kwargs, "ttl": ttl, "replace_ttl": True}
-                    return cache_key, cached_data, {**kwargs, "ttl": ttl}
-                if self._request_ttl_replaces_live_expiry(kwargs, _cache_kwargs):
-                    return cache_key, cached_data, {**kwargs, "replace_ttl": True}
-                return cache_key, cached_data, kwargs
-            else:
-                raise Exception("cache key is None")
-        except Exception as e:
-            raise e
+            ttl: Final = response_cache_policy_ttl(kwargs)
+            cached_data: Final = {
+                "timestamp": time.time(),
+                "response": result,
+                **({"response_cache_ttl": ttl} if ttl is not None and not self._is_semantic_cache() else {}),
+            }
+            if ttl is not None:
+                if self.type == LiteLLMCacheType.LOCAL:
+                    return cache_key, cached_data, {**kwargs, "ttl": ttl, "replace_ttl": True}
+                return cache_key, cached_data, {**kwargs, "ttl": ttl}
+            if self._request_ttl_replaces_live_expiry(kwargs, _cache_kwargs):
+                return cache_key, cached_data, {**kwargs, "replace_ttl": True}
+            return cache_key, cached_data, kwargs
+        return None
 
     def _request_ttl_replaces_live_expiry(
         self, write_kwargs: Mapping[str, object], cache_controls: Mapping[str, object] | None
@@ -1142,7 +1323,12 @@ class Cache:
             if self.should_use_cache(**kwargs) is not True:
                 return
             with response_cache_phase("set"):
-                cache_key, cached_data, kwargs = self._add_cache_logic(result=result, **kwargs)
+                cache_entry = self._add_cache_logic(  # rebind-ok: cache entry is optional
+                    result=result, **kwargs
+                )
+                if cache_entry is None:
+                    return
+                cache_key, cached_data, kwargs = cache_entry
                 self.cache.set_cache(cache_key, cached_data, **kwargs)
         except Exception as e:
             self._log_add_cache_failure(e)
@@ -1166,7 +1352,12 @@ class Cache:
                     # high traffic - fill in results in memory and then flush
                     await self.batch_cache_write(result, **kwargs)
                 else:
-                    cache_key, cached_data, kwargs = self._add_cache_logic(result=result, **kwargs)
+                    cache_entry = self._add_cache_logic(  # rebind-ok: cache entry is optional
+                        result=result, **kwargs
+                    )
+                    if cache_entry is None:
+                        return
+                    cache_key, cached_data, kwargs = cache_entry
                     if dynamic_cache_object is not None:
                         await dynamic_cache_object.async_set_cache(cache_key, cached_data, **kwargs)
                     else:
@@ -1284,8 +1475,10 @@ class Cache:
         input: str,
         kwargs: dict[str, object],
         idx_in_result_data: int = 0,
-    ) -> tuple[str, dict[str, object], dict[str, object]]:
+    ) -> tuple[str, dict[str, object], dict[str, object]] | None:
         preset_cache_key: Final = self.get_cache_key(**kwargs_for_input(kwargs, input, idx_in_result_data))
+        if preset_cache_key is None:
+            return None
         kwargs["cache_key"] = preset_cache_key
         embedding_response: Final = _embedding_item(result, idx_in_result_data)
 
@@ -1308,11 +1501,10 @@ class Cache:
             prompt_tokens_details=prompt_tokens_details,
         )
 
-        _, cached_data, kwargs = self._add_cache_logic(
+        return self._add_cache_logic(
             result=embedding_dict,
             **kwargs,
         )
-        return preset_cache_key, cached_data, kwargs
 
     async def async_add_cache_pipeline(
         self, result: EmbeddingResponse, dynamic_cache_object: BaseCache | None = None, **kwargs: object
@@ -1343,16 +1535,18 @@ class Cache:
                 cache_list: Final = []
                 if isinstance(kwargs["input"], list):
                     for idx, i in enumerate(kwargs["input"]):
-                        (
-                            cache_key,
-                            cached_data,
-                            kwargs,
-                        ) = self.add_embedding_response_to_cache(result, i, kwargs, idx)
+                        cache_entry = self.add_embedding_response_to_cache(result, i, kwargs, idx)
+                        if cache_entry is None:
+                            return
+                        cache_key, cached_data, kwargs = cache_entry
                         cache_list.append((cache_key, cached_data))
                 elif isinstance(kwargs["input"], str):
-                    cache_key, cached_data, kwargs = self.add_embedding_response_to_cache(
+                    cache_entry = self.add_embedding_response_to_cache(  # rebind-ok: embedding entry is optional
                         result, kwargs["input"], kwargs
                     )
+                    if cache_entry is None:
+                        return
+                    cache_key, cached_data, kwargs = cache_entry
                     cache_list.append((cache_key, cached_data))
 
                 if dynamic_cache_object is not None:
@@ -1392,7 +1586,12 @@ class Cache:
 
     async def batch_cache_write(self, result: object, **kwargs: object):
         scoped_ttl: Final = response_cache_policy_ttl(kwargs)
-        cache_key, cached_data, kwargs = self._add_cache_logic(result=result, **kwargs)
+        cache_entry = self._add_cache_logic(  # rebind-ok: cache entry is optional
+            result=result, **kwargs
+        )
+        if cache_entry is None:
+            return
+        cache_key, cached_data, kwargs = cache_entry
         await self.cache.batch_cache_write(cache_key, cached_data, **{**kwargs, "scoped_ttl": scoped_ttl})
 
     async def ping(self) -> object:
