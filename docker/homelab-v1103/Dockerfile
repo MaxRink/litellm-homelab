@@ -7,14 +7,14 @@
 # below is a file this repository still changes relative to upstream.
 #
 # Build context is the repository root:
-#   docker build -f docker/homelab-v1103/Dockerfile -t litellm-homelab:v1.112.0 .
+#   docker build -f docker/homelab-v1103/Dockerfile -t litellm-homelab:v1.113.4 .
 #
 # The directory keeps its v1103 name so the publish workflow path stays stable.
 #
 # Runtime switches (see HOMELAB.md):
 #   LITELLM_HOMELAB_UNLIMITED=true   unlimited licence mode (default)
 #   LITELLM_HOMELAB_UNLIMITED=false  restore upstream community enforcement
-ARG BASE_IMAGE=ghcr.io/berriai/litellm:v1.112.0@sha256:7e26f198655a9c3f5e920a3de3f99cb6a12d8e9ace2fa6259a95909f1f208dcd
+ARG BASE_IMAGE=ghcr.io/berriai/litellm:v1.113.4@sha256:81d3e9bd0f7f2009b8da0fcf2c047f8b83b1dabbd040e62db613cb43ea597bed
 FROM ${BASE_IMAGE}
 
 ARG SITE=/app/.venv/lib/python3.13/site-packages/litellm
